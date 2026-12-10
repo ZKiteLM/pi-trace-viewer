@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -96,6 +96,17 @@ describe("TraceStore", () => {
 		expect(call.context?.systemPrompt).toBe("system");
 		expect(call.providerRequests).toHaveLength(1);
 		expect(call.outputEvents[0].event).toMatchObject({ type: "text_delta", delta: "ok" });
+	});
+
+	it("loads only the last 64 MiB of a large trace", () => {
+		const { snapshot, store } = createStore();
+		const call = (callId: string, sequence: number) =>
+			`${JSON.stringify({ type: "call_started", callId, kind: "agent", schemaVersion: 1, sessionId: snapshot.id, sequence, timestamp: new Date(sequence).toISOString() })}\n`;
+		appendFileSync(store.filePath!, call("old", 10));
+		appendFileSync(store.filePath!, Buffer.alloc(65 * 1024 * 1024, "\n"));
+		appendFileSync(store.filePath!, call("new", 11));
+		const recovered = new TraceStore(snapshot);
+		expect(recovered.getCalls().map((entry) => entry.callId)).toEqual(["new"]);
 	});
 
 	it("ignores a truncated final JSONL record during recovery", () => {

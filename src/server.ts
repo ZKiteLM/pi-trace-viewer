@@ -206,12 +206,21 @@ class LocalViewerController implements ViewerController {
 	}
 
 	private json(response: ServerResponse, status: number, value: unknown): void {
+		let body: string;
+		try {
+			body = JSON.stringify(value);
+		} catch (error) {
+			// RangeError when the payload exceeds V8's max string length. Throwing here
+			// would be an uncaught exception in the host process.
+			status = 500;
+			body = JSON.stringify({ error: error instanceof Error ? error.message : String(error) });
+		}
 		response.writeHead(status, {
 			"Content-Type": "application/json; charset=utf-8",
 			"Cache-Control": "no-store",
 			"X-Content-Type-Options": "nosniff",
 		});
-		response.end(JSON.stringify(value));
+		response.end(body);
 	}
 
 	private broadcast(event: string, data: unknown): void {

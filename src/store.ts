@@ -4,7 +4,10 @@ import { StringDecoder } from "node:string_decoder";
 import type { CallView, SessionSnapshot, TracePersistence, TraceRecord } from "./types.ts";
 import { TRACE_SCHEMA_VERSION } from "./types.ts";
 
-export type TraceListener = (record: TraceRecord) => void;
+/** How much of an existing trace file is loaded into memory at startup. */
+const LOAD_TAIL_BYTES = 64 * 1024 * 1024;
+
+export type TraceListener =(record: TraceRecord) => void;
 type TraceRecordInput = TraceRecord extends infer RecordType
 	? RecordType extends TraceRecord
 		? Omit<RecordType, "schemaVersion" | "sessionId" | "sequence" | "timestamp"> & { timestamp?: string }
@@ -145,6 +148,10 @@ export class TraceStore {
 	private load(): void {
 		if (!this.filePath || !existsSync(this.filePath)) return;
 		const loaded: TraceRecord[] = [];
+		// Every record is kept in memory and the viewer serializes all calls into one
+		// JSON string, which V8 caps at ~512 MiB. Load only the tail of large traces;
+		// older records stay on disk but are not shown.
+		const startOffset = Math.max(0, statSync(this.filePath).size - LOAD_TAIL_BYTES);
 		readLinesSync(this.filePath, (line) => {
 			try {
 				const record = JSON.parse(line) as TraceRecord;
@@ -154,7 +161,7 @@ export class TraceStore {
 			} catch {
 				// A truncated final line is expected after an abrupt process exit.
 			}
-		});
+		}, undefined, startOffset);
 		this.records = loaded;
 		this.sequence = loaded.reduce((max, record) => Math.max(max, record.sequence), 0);
 	}
@@ -205,25 +212,36 @@ export function readLinesSync(
 	filePath: string,
 	onLine: (line: string) => void,
 	bufferSize = 64 * 1024,
+	startOffset = 0,
 ): void {
 	const fd = openSync(filePath, "r");
 	const buffer = Buffer.alloc(bufferSize);
 	let remainder = "";
 	const decoder = new StringDecoder("utf8");
+	// Starting mid-file lands inside a line; drop it rather than parse a fragment.
+	let skipFirstLine = startOffset > 0;
 
 	try {
 		let bytesRead = 0;
-		while ((bytesRead = readSync(fd, buffer, 0, bufferSize, null)) > 0) {
+		let position = startOffset;
+		while ((bytesRead = readSync(fd, buffer, 0, bufferSize, position)) > 0) {
+			position += bytesRead;
 			const text = remainder + decoder.write(buffer.subarray(0, bytesRead));
 			const lines = text.split("\n");
 			remainder = lines.pop() ?? "";
+			if (skipFirstLine && lines.length > 0) {
+				lines.shift();
+				skipFirstLine = false;
+			} else if (skipFirstLine) {
+				remainder = "";
+			}
 			for (const line of lines) {
 				const trimmed = line.trim();
 				if (trimmed) onLine(trimmed);
 			}
 		}
 		const finalChunk = (remainder + decoder.end()).trim();
-		if (finalChunk) {
+		if (finalChunk && !skipFirstLine) {
 			onLine(finalChunk);
 		}
 	} finally {
